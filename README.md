@@ -26,8 +26,9 @@ CANCEL 或 ACK+BYE。Docker Compose 一键启动 **网页 + 两部可配置行�
 | 迟到接听仍按落选处理 | 收信 worker 常驻、Call-ID 全局索引；会话结束后的 200 仍 ACK + 唯一 BYE，并记 `late_answer` 事件 |
 | Docker Compose 启动网页与两部模拟分机 | `docker-compose.yml` 三个服务 `web`/`ext1`/`ext2`，均带 healthcheck |
 | 分机可拒接/延迟接听/撤销后应答 | `ext/sim_extension.py` 五种（+竞速测试）模式，HTTP `/mode` 热配置 |
-| 查看各分机实收信令 | 分机内置信令日志 `GET /signaling`；Web 代理 `/api/extensions/{key}/signaling`；页面三个信令标签页 |
-| 交付前核对并试拨关键场景 | `scripts/selftest.py` 8 个场景 118 条断言全过；另有 jsdom 页面冒烟（见第 6 节） |
+| 查看各分机实收信令 | 分机信令日志按会话标记；`GET /signaling?session=<id>` 只返回该轮；Web 代理 `/api/extensions/{key}/signaling?session=<id>`；页面三个信令标签页 |
+| 两轮重叠共用模拟分机互不干扰 | 本轮行为随 INVITE 的 `X-Dutydial-Behavior` 下发并按 INVITE 快照；日志按 `X-Dutydial-Session`/Call-ID 归属；不再整表 `/reset`（见第 4.1 节） |
+| 交付前核对并试拨关键场景 | `scripts/selftest.py` 10 个场景 151 条断言全过；另有 jsdom 双标签页重叠冒烟（见第 6 节） |
 
 ## 2. 目录结构
 
@@ -46,15 +47,15 @@ CANCEL 或 ACK+BYE。Docker Compose 一键启动 **网页 + 两部可配置行�
 │       ├── config.py           # 环境变量/分机目标配置
 │       ├── models.py           # DialRequest / ExtBehavior 校验
 │       ├── sip_endpoint.py     # asyncio UDP 传输
-│       ├── orchestrator.py     # 两路对话状态机、定时器、决胜与撤销/BYE 规则
+│       ├── orchestrator.py     # 两路对话状态机、定时器、决胜与撤销/BYE 规则；轮次/行为随 INVITE 下发
 │       ├── ctrl_http.py        # 访问分机控制接口的标准库 HTTP 工具
 │       └── static/             # index.html / app.js / styles.css
 ├── ext/
 │   ├── Dockerfile
-│   └── sim_extension.py        # 模拟分机：SIP/UDP UAS + HTTP 控制 + 信令日志（纯标准库）
+│   └── sim_extension.py        # 模拟分机：SIP/UDP UAS + HTTP 控制 + 按会话隔离的信令日志（纯标准库）
 └── scripts/
     ├── run_local.sh            # 无 Docker 时本机一键起三进程（测试端口 5061/5062/8000）
-    └── selftest.py             # 8 场景端到端断言（仅标准库 + sipkit）
+    └── selftest.py             # 10 场景端到端断言（仅标准库 + sipkit）
 ```
 
 ## 3. 用 Docker Compose 启动（推荐交付方式）
@@ -90,8 +91,20 @@ docker compose up --build
    - `同步竞速接听`：到点无条件发 200（用于确定性构造双应答竞争）。
 3. 点**开始试拨**；或直接点 8 个**关键场景一键演示**按钮（会自动填参并发起）。
 4. 右侧看事件时间线、A/B 路状态 chip；下方三个标签页分别查看
-   **本端 SIP 栈**、**分机一 1001 实收**、**分机二 1002 实收**的完整报文（约 1s 刷新）。
+   **本端 SIP 栈**、**分机一 1001 本轮实收/实发**、**分机二 1002 本轮实收/实发**
+   的完整报文（约 1s 刷新）——分机标签页只显示当前会话的报文，不会混入另一轮。
 5. 接通后可点**挂断**，向赢家发 BYE，分机标签页可看到 BYE/200。
+
+### 两轮重叠（另一标签页再拨一轮）
+
+页面发起新试拨只是新建一个 `session_id`，旧会话继续按自己的定时器运行。可以：
+
+1. 在标签页一按“① 标准补拨”等场景，让一号/二号分机先进入振铃、等待补拨；
+2. 在标签页二把二号分机设为“立即接听”，再点**开始试拨**；
+3. 两轮各用自己提交的分机行为：标签页一先拨的一轮仍在原定补拨时点拨出，
+   二号分机对第一轮的 INVITE 仍按“只振铃”执行、对第二轮才“立即接听”；
+4. 每个标签页的分机面板只列本会话的报文；后开的一轮不影响先开一轮已有记录，
+   先开一轮的迟到 200 也仍记回原会话并 ACK + 唯一 BYE。
 
 ### HTTP API
 
@@ -102,8 +115,8 @@ docker compose up --build
 | POST | `/api/dial` | 发起试拨，body 为 `DialRequest`，返回 `{session_id}` |
 | GET | `/api/sessions/{id}` | 会话快照：状态/结果/各路状态/时间线/本端 SIP 日志 |
 | POST | `/api/sessions/{id}/hangup` | 挂断赢家（或提前结束在途路） |
-| GET | `/api/extensions/{key}/signaling?limit=400` | 代理分机信令日志（`ext1`/`ext2`） |
-| POST | `/api/extensions/{key}/reset` | 清空分机信令日志 |
+| GET | `/api/extensions/{key}/signaling?limit=400&session=<id>` | 代理分机信令日志（`ext1`/`ext2`）；带 `session` 时只返回该轮实收/实发 |
+| POST | `/api/extensions/{key}/reset?session=<id>` / `?all=true` | 只清该轮报文；缺省只清无归属的全局报文；`all=true` 才整体清空（调试用） |
 | GET | `/api/healthz` | 健康检查 |
 
 `POST /api/dial` 示例：
@@ -117,8 +130,30 @@ docker compose up --build
 }
 ```
 
-发起时 Web 会先调用分机 `POST /reset`（清空旧日志）与 `POST /mode`（下发本次行为），
-因此每次试拨的分机信令面板只对应本次场景。
+发起时 Web 会调用分机 `POST /mode`（仅作兼容/可观测，便于直连 `/state` 查看），
+真正的行为随每个 INVITE 的 `X-Dutydial-Behavior` 下发并在分机侧按呼叫快照，因此
+**两轮交错时后一轮的 `/mode` 不会改变先开一轮的在途呼叫**。同时不再清空分机全局日志，
+分机日志按 `X-Dutydial-Session`（随 INVITE/CANCEL/ACK/BYE 携带，CANCEL/ACK/BYE 无此头时
+按已登记的 Call-ID 归属）打标，页面按 `session` 过滤，只展示本轮报文。
+
+### 4.1 两轮重叠时的隔离规则
+
+| 维度 | 修复前（全局共享） | 修复后（按轮隔离） |
+| --- | --- | --- |
+| 分机行为 | 进程级 `cfg`，后一轮 `/mode` 立即改写先开一轮正在振铃的呼叫 | INVITE 携带行为头，分机在 `on_invite` 时快照到该呼叫的 `CallState.cfg`，之后不再变 |
+| 分机信令日志 | 所有轮次同一份；每轮发起时 `POST /reset` 清空整表 | 每条日志带 `session` 归属；发起时不清空；`GET /signaling?session=` 只读本轮 |
+| 迟到应答 | 依赖 Call-ID 全局索引（本就按轮） | 保持；且其收发报文归回原轮会话标记 |
+| 定时器 | 每会话独立（本就如此） | 保持；先开一轮按原补拨时点/总时限 |
+
+分机侧 INVITE 头示例：
+
+```
+X-Dutydial-Session: 1dafd022
+X-Dutydial-Behavior: mode=ring;delay=0;reject_code=486;late_delay=0.8
+```
+
+未携带这两个扩展头的 INVITE（例如单独用调试工具直拨分机）仍回落到 `/mode` 全局配置，
+兼容原用法。
 
 ## 4. 信令时序（标准补拨场景实测）
 
@@ -178,11 +213,11 @@ python3 scripts/selftest.py
 
 ## 6. 实测结果（2026-12-07，本机三进程 + 真实 UDP 环回）
 
-`scripts/selftest.py` 覆盖单元往返、页面资源、8 个关键场景，**最终一轮 118 条断言全部通过（退出码 0）**：
+`scripts/selftest.py` 覆盖单元往返、页面资源、10 个关键场景，**最终一轮 151 条断言全部通过（退出码 0）**：
 
 | # | 场景 | 关键断言 | 结果 |
 | --- | --- | --- | --- |
-| 单元 | sipkit 报文解析/序列化/地址参数 | INVITE 往返、CRLF、To tag、host:port | ✅ 6/6 |
+| 单元 | sipkit 报文解析/序列化/地址参数 + 分机行为头 | INVITE 往返、CRLF、To tag、host:port；行为头合法项生效、非法项忽略 | ✅ 9/9 |
 | 页面 | `/`、`/static/app.js`、`/static/styles.css`、`/api/state` | 200 且两个分机 | ✅ 4/4 |
 | 1 | 标准补拨 + 挂断 | A 在 0s 首拨、B 在 2.007s 补拨；B 200 胜出；A 收 1×CANCEL 回 487；双方 ACK；挂断后 B 收 1×BYE 回 200，会话 ended | ✅ 27/27 |
 | 2 | 一号拒接 | A 0.3s 回 486 并收 ACK；B 在 0.306s **提前补拨**（事件标注“提前补拨”），延迟 1s 接听；无 CANCEL | ✅ 14/14 |
@@ -192,25 +227,30 @@ python3 scripts/selftest.py
 | 6 | 撤销后迟到应答（有赢家） | A 3s 胜出 → 对 B 的 CANCEL 早于 B 迟到 200；B 收 CANCEL、回 200(CANCEL)、再发 1×200(INVITE)；Web 对迟到 200 回 ACK 并**仅发 1×BYE**；B 最终 closed | ✅ 21/21 |
 | 7 | 超时后迟到应答 | 结果仍 `no_answer_timeout`；ext1 撤销后迟到 200 → ACK → 唯一 BYE → 200；ext2 正常 487 无迟到 200 | ✅ 14/14 |
 | 8 | 双路近乎同时接听 | `race_answer` 构造两路同点 200；两份 200 各收 1×ACK；竞争后合计仅 1×BYE（落选）；挂断赢家后合计 2×BYE | ✅ 11/11 |
+| 9 | **两轮重叠共用分机** | 先开一轮 B 仍在 2.505s 补拨、始终未接听（`answered_t=None`）并最终 `canceled`；后开一轮正常 `connected_ext2`；两轮分机面板的 Call-ID 集合各属本会话（`session` 标记一致），先开一轮 ext2 面板**无 200(INVITE)**、有 1×CANCEL；另一轮开拨/挂断后首轮报文仍可查 | ✅ 24/24 |
+| 10 | **两轮重叠时的迟到应答** | 首轮 ext2 撤销后迟到 200 仍记回首轮：时间线 `late_answer`、面板 1×200/1×ACK/1×BYE、`bye_sent=True`；后开一轮只有自己的 603，未收到首轮 BYE | ✅ 8/8 |
 
-此外用 jsdom 24 加载**运行中的真实页面**做了 DOM 冒烟（驱动脚本在临时目录，未入库）：
-点击“① 标准补拨”预设后，横幅变为“✅ 已接通 二号分机 1002”，时间线渲染 15 条，
-B chip 显示“已接听 200”；ext1 标签含 `CANCEL sip:1001`（7 个报文块）、
-ext2 标签含 `200 OK`/`ACK sip:1002` 且无 CANCEL（5 块）、本端标签 12 块；
-点挂断后状态“📴 已结束”、按钮禁用；**无任何页面脚本错误**。
+此外用 jsdom 24 加载**运行中的真实页面**做了双标签页重叠冒烟（驱动脚本在临时目录，未入库）：
+标签页一按“开始试拨”（ext1/ext2 均 `ring`，2.5s 补拨），0.9s 后标签页二把 ext2 设为
+“立即接听”并再发起一轮。实测标签页二横幅“✅ 已接通 二号分机 1002”、B chip “已接听 200”；
+标签页一始终“📞 试拨进行中”并最终“⛔ 未接通”。标签页一 ext2 面板（7 块）**无 `200 OK`
+(INVITE)**、含本轮 `CANCEL`；标签页二 ext2 面板 5 块含自己的 `200 OK`，挂断后恰有 1 个
+`BYE`。两轮无串台，**无任何页面脚本错误**。
 
 人工导出的真实报文核对（节选，完整转录曾保存于测试机 `/tmp/demo-transcript.txt`）：
 
-- INVITE 含独立 `Call-ID`、`From;tag`、`Via;branch=z9hG4bK…;rport`、`CSeq: 1 INVITE`、`Contact`、`Max-Forwards: 70`；
+- INVITE 含独立 `Call-ID`、`From;tag`、`Via;branch=z9hG4bK…;rport`、`CSeq: 1 INVITE`、`Contact`、`Max-Forwards: 70`，以及本轮 `X-Dutydial-Session`/`X-Dutydial-Behavior`；
 - CANCEL 与原 INVITE **同一 Via branch**，`CSeq: 1 CANCEL`，Request-URI/From/To/Call-ID 一致；
 - 对 487 的事务 ACK 复用 INVITE Via branch、`CSeq: 1 ACK`；
 - 对 200 的 ACK 使用**新 Via branch**、携带 UAS 的 To tag、发往 200 的 Contact；
 - 挂断 BYE 使用 `CSeq: 2 BYE` 与完整对话 tag。
 
-> 调试中发现并修复的两个问题（最终代码已含修复并复跑全绿）：
+> 调试中发现并修复的问题（最终代码已含修复并复跑全绿）：
 > 1. 场景 8 最初用两个 `delay_answer` 对齐计时，CANCEL 与第二路应答同点竞争导致
 >    时序偶发，改为新增确定性的 `race_answer` 模式验证双应答决胜；
-> 2. 分机 100/180 缺少原因短语映射（显示 Unknown），已补 `100 Trying`/`180 Ringing` 等。
+> 2. 分机 100/180 缺少原因短语映射（显示 Unknown），已补 `100 Trying`/`180 Ringing` 等；
+> 3. 两轮重叠时全局 `/mode` 与整表 `/reset` 造成行为串台、面板互相清空——本轮修复，
+>    新增场景 9/10 与 jsdom 双标签页冒烟回归。
 
 ## 7. 实现取舍与未完成项 / 限制
 
@@ -225,10 +265,15 @@ ext2 标签含 `200 OK`/`ACK sip:1002` 且无 CANCEL（5 块）、本端标签 1
    页面也没有真实语音。
 4. **无持久化/鉴权/多用户**：会话保存在 Web 进程内存（重启即失），单值班台演示用途；
    分机控制接口无认证（仅在可信 Docker 网络/本机暴露）。
-5. 模拟分机是脚本化 UAS，不是完整 SIP 终端；其行为由页面对应的 `/mode` 配置驱动，
-   场景预设用于覆盖题目要求的全部边界（拒接、延迟、撤销后应答、双拒、超时、竞速）。
+5. 模拟分机是脚本化 UAS，不是完整 SIP 终端；其行为由 INVITE 携带的本轮行为头
+   （或未携带时回落到进程级 `/mode`）驱动，场景预设用于覆盖题目要求的全部边界
+   （拒接、延迟、撤销后应答、双拒、超时、竞速、两轮重叠）。
 6. 前端为原生 JS + 轮询（会话 0.7s、分机信令 1.2s），未引入 WebSocket；
    演示规模下足够，超大日志只渲染最近 80 条/保留最近 500 条。
+7. **两轮隔离的边界**：分机行为在 INVITE 到达时快照，之后同一呼叫不再响应 `/mode`；
+   但若两轮恰好对同一分机使用**完全相同的 Call-ID**（本项目不会，每路都新生成），
+   仍会被分机当作 INVITE 重传处理——这属于 SIP 事务语义，不在本轮修复范围。
+   分机日志容量为 1000 条，超出后最旧报文会被丢弃；尚无按会话持久化/导出。
 
 ## 8. 本地开发命令备忘
 

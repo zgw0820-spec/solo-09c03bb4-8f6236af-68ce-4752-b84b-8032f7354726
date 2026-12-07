@@ -13,6 +13,15 @@
   answer_after_cancel  振铃；收到 CANCEL 先回 200(CANCEL)，再等 late_delay 向 INVITE 发 200（迟到接听）
   race_answer          到 delay 后无条件发 200（即使 CANCEL 同时到达），用于双应答竞速测试
 
+按轮隔离：
+  Web 在每个 INVITE 中携带
+    X-Dutydial-Session:  <本轮会话 id>
+    X-Dutydial-Behavior: mode=...;delay=...;reject_code=...;late_delay=...
+  分机在收到 INVITE 时对该呼叫“快照”本条行为，之后不再受其他轮次 /mode 修改影响。
+  信令日志同时按 Call-ID 关联的会话 id 打标；GET /signaling?session=<id> 只返回该轮
+  实收/实发的报文，因此两轮重叠时互不串台。未携带这些头的 INVITE 仍回落到进程级
+  /mode 配置（兼容单独调试分机）。
+
 仅信令，不协商/传输任何媒体。
 """
 from __future__ import annotations
@@ -67,6 +76,48 @@ DEFAULT_CFG = {
     "late_delay": 0.8,
 }
 
+VALID_MODES = {
+    "auto", "delay_answer", "reject", "ring", "answer_after_cancel", "race_answer",
+}
+
+# INVITE 中携带本轮配置的自定义头（SIP 允许未知扩展头，UAS 应按需忽略）
+HDR_SESSION = "X-Dutydial-Session"
+HDR_BEHAVIOR = "X-Dutydial-Behavior"
+
+
+def parse_behavior(value: str | None) -> dict:
+    """解析 `mode=auto;delay=0.4;reject_code=486;late_delay=0.8`。
+
+    只接受合法值；非法/缺失的项不出现，调用方再与 DEFAULT_CFG 合并。
+    """
+    out: dict = {}
+    for item in (value or "").split(";"):
+        item = item.strip()
+        if not item or "=" not in item:
+            continue
+        key, raw = item.split("=", 1)
+        key, raw = key.strip().lower(), raw.strip()
+        if key == "mode" and raw in VALID_MODES:
+            out["mode"] = raw
+        elif key == "delay":
+            try:
+                out["delay"] = max(0.0, min(60.0, float(raw)))
+            except ValueError:
+                pass
+        elif key == "late_delay":
+            try:
+                out["late_delay"] = max(0.0, min(60.0, float(raw)))
+            except ValueError:
+                pass
+        elif key == "reject_code":
+            try:
+                code = int(raw)
+                if 300 <= code <= 699:
+                    out["reject_code"] = code
+            except ValueError:
+                pass
+    return out
+
 
 class SignalingLog:
     def __init__(self, capacity: int = 1000):
@@ -75,7 +126,8 @@ class SignalingLog:
         self._next_id = 1
         self.capacity = capacity
 
-    def add(self, direction: str, peer: str, text: str) -> dict:
+    def add(self, direction: str, peer: str, text: str,
+            session: str | None = None) -> dict:
         now = time.time()
         entry = {
             "id": 0,
@@ -84,6 +136,7 @@ class SignalingLog:
                     + f".{int((now % 1) * 1000):03d}",
             "dir": direction,
             "peer": peer,
+            "session": session,       # 本轮会话 id；None 表示与本项目轮次无关
             "text": text,
         }
         with self._lock:
@@ -94,9 +147,17 @@ class SignalingLog:
                 self._events = self._events[-self.capacity:]
         return entry
 
-    def list(self, limit: int = 300) -> list[dict]:
+    def list(self, limit: int = 300, session: str | None = None) -> list[dict]:
         with self._lock:
-            return [dict(e) for e in self._events[-limit:]]
+            events = self._events
+            if session:
+                events = [e for e in events if e.get("session") == session]
+            return [dict(e) for e in events[-limit:]]
+
+    def clear_session(self, session: str | None = None) -> None:
+        """清空指定会话的日志；session=None 时只清无归属的全局报文。"""
+        with self._lock:
+            self._events = [e for e in self._events if e.get("session") != session]
 
     def reset(self) -> None:
         with self._lock:
@@ -105,10 +166,14 @@ class SignalingLog:
 
 
 class CallState:
-    def __init__(self, call_id: str, addr: tuple[str, int], request: SipMessage):
+    def __init__(self, call_id: str, addr: tuple[str, int], request: SipMessage,
+                 cfg: dict, session: str | None = None):
         self.call_id = call_id
         self.addr = addr
         self.request = request
+        # 本轮行为快照：INVITE 到达时定格，之后 /mode 变更不影响本呼叫
+        self.cfg = dict(cfg)
+        self.session = session
         self.to_tag = new_tag()
         self.cancel_event = threading.Event()
         self.last_response: bytes | None = None
@@ -163,10 +228,12 @@ class SipSimulator:
         self._running = True
 
     # ---- 发送与日志 ----
-    def send_message(self, msg: SipMessage, addr: tuple[str, int]) -> bytes:
+    def send_message(self, msg: SipMessage, addr: tuple[str, int],
+                     session: str | None = None) -> bytes:
         data = serialize_message(msg)
         self.sock.sendto(data, addr)
-        self.state.log.add("send", f"{addr[0]}:{addr[1]}", data.decode("utf-8", "replace"))
+        self.state.log.add("send", f"{addr[0]}:{addr[1]}",
+                           data.decode("utf-8", "replace"), session=session)
         return data
 
     def build_response(self, req: SipMessage, code: int, *,
@@ -195,11 +262,15 @@ class SipSimulator:
             except OSError:
                 break
             peer = f"{addr[0]}:{addr[1]}"
-            self.state.log.add("recv", peer, data.decode("utf-8", "replace"))
             try:
                 msg = parse_message(data)
             except Exception:  # noqa: BLE001
+                self.state.log.add("recv", peer, data.decode("utf-8", "replace"))
                 continue
+            # 按本轮会话标记日志；Call-ID 的归属在 handle_request 里维护
+            session = self.session_for(msg)
+            self.state.log.add("recv", peer, data.decode("utf-8", "replace"),
+                               session=session)
             try:
                 if msg.is_request():
                     self.handle_request(msg, addr)
@@ -207,6 +278,16 @@ class SipSimulator:
             except Exception:  # noqa: BLE001
                 import traceback
                 traceback.print_exc()
+
+    def session_for(self, msg: SipMessage) -> str | None:
+        """取报文所属轮次：优先显式扩展头，其次已登记的 Call-ID。"""
+        explicit = msg.header(HDR_SESSION)
+        if explicit:
+            return explicit
+        cid = msg.header("Call-ID", "") or ""
+        with self.state.lock:
+            call = self.state.calls.get(cid)
+        return call.session if call is not None else None
 
     def stop(self) -> None:
         self._running = False
@@ -224,14 +305,16 @@ class SipSimulator:
         elif method == "CANCEL":
             self.on_cancel(msg, addr, cid)
         elif method == "BYE":
-            self.on_bye(msg, addr)
+            self.on_bye(msg, addr, cid)
         elif method == "ACK":
             # ACK 无需应答；日志已记录
             return
         else:
-            self.send_message(self.build_response(msg, 501), addr)
+            session = self.session_for(msg)
+            self.send_message(self.build_response(msg, 501), addr, session=session)
 
     def on_invite(self, req: SipMessage, addr: tuple[str, int], cid: str) -> None:
+        session = req.header(HDR_SESSION) or None
         with self.state.lock:
             call = self.state.calls.get(cid)
         if call is not None:
@@ -241,55 +324,64 @@ class SipSimulator:
                 self.state.log.add(
                     "send", f"{addr[0]}:{addr[1]}",
                     call.last_response.decode("utf-8", "replace"),
+                    session=call.session,
                 )
             else:
                 resp = self.build_response(req, 100)
-                call.last_response = self.send_message(resp, addr)
+                call.last_response = self.send_message(resp, addr, session=call.session)
             return
 
-        call = CallState(cid, addr, req)
+        # 本轮行为：INVITE 携带的 X-Dutydial-Behavior 优先，否则用进程级 /mode 配置
+        cfg = dict(DEFAULT_CFG)
+        cfg.update(self.state.get_cfg())
+        cfg.update(parse_behavior(req.header(HDR_BEHAVIOR)))
+        call = CallState(cid, addr, req, cfg, session)
         with self.state.lock:
             self.state.calls[cid] = call
 
         # 立即 100 Trying
         trying = self.build_response(req, 100)
-        call.last_response = self.send_message(trying, addr)
+        call.last_response = self.send_message(trying, addr, session=call.session)
 
-        cfg = self.state.get_cfg()
         thread = threading.Thread(
-            target=self.invite_flow, args=(call, req, addr, cfg),
+            target=self.invite_flow, args=(call, req, addr),
             name=f"ext{EXT_NUMBER}-call-{cid[:8]}", daemon=True,
         )
         call.flow_thread = thread
         thread.start()
 
     def on_cancel(self, req: SipMessage, addr: tuple[str, int], cid: str) -> None:
-        # 无论是否找到对话，都对 CANCEL 回 200
-        ok = self.build_response(req, 200)
-        self.send_message(ok, addr)
         with self.state.lock:
             call = self.state.calls.get(cid)
+        session = (req.header(HDR_SESSION) or None) or (call.session if call else None)
+        # 无论是否找到对话，都对 CANCEL 回 200
+        ok = self.build_response(req, 200)
+        self.send_message(ok, addr, session=session)
         if call is not None:
             call.cancel_event.set()
 
-    def on_bye(self, req: SipMessage, addr: tuple[str, int]) -> None:
+    def on_bye(self, req: SipMessage, addr: tuple[str, int], cid: str) -> None:
+        with self.state.lock:
+            call = self.state.calls.get(cid)
+        session = (req.header(HDR_SESSION) or None) or (call.session if call else None)
         ok = self.build_response(req, 200)
-        self.send_message(ok, addr)
+        self.send_message(ok, addr, session=session)
 
     # ---- 各行为的呼叫流程 ----
     def _send_ringing(self, call: CallState, req: SipMessage, addr) -> None:
         ring = self.build_response(req, 180, to_tag=call.to_tag)
-        call.last_response = self.send_message(ring, addr)
+        call.last_response = self.send_message(ring, addr, session=call.session)
 
     def _send_invite_final(self, call: CallState, req: SipMessage, addr, code: int,
                             contact: bool = False) -> bytes:
         resp = self.build_response(req, code, to_tag=call.to_tag, contact=contact)
-        data = self.send_message(resp, addr)
+        data = self.send_message(resp, addr, session=call.session)
         call.last_response = data
         return data
 
-    def invite_flow(self, call: CallState, req: SipMessage, addr: tuple[str, int],
-                    cfg: dict) -> None:
+    def invite_flow(self, call: CallState, req: SipMessage, addr: tuple[str, int]) -> None:
+        # 用呼叫建立时的行为快照，期间不被其他轮次的 /mode 改写
+        cfg = call.cfg
         mode = cfg["mode"]
         delay = float(cfg["delay"])
         reject_code = int(cfg["reject_code"])
@@ -388,8 +480,11 @@ def make_handler(state: SimState) -> type[BaseHTTPRequestHandler]:
                     limit = int(qs.get("limit", ["300"])[0])
                 except ValueError:
                     limit = 300
+                session = qs.get("session", [""])[0] or None
                 self._send_json({"ext": EXT_NUMBER, "name": EXT_NAME,
-                                 "events": state.log.list(max(1, min(2000, limit)))})
+                                 "session": session,
+                                 "events": state.log.list(max(1, min(2000, limit)),
+                                                          session=session)})
             else:
                 self._send_json({"error": "not found", "path": parsed.path}, 404)
 
@@ -408,8 +503,15 @@ def make_handler(state: SimState) -> type[BaseHTTPRequestHandler]:
                 cfg = state.update_cfg(payload)
                 self._send_json({"ok": True, "cfg": cfg})
             elif parsed.path == "/reset":
-                state.reset()
-                self._send_json({"ok": True, "reset": True})
+                # 默认只清空“无会话归属”的日志；带 session 时只清该轮。
+                # 不再整表清空，避免把另一轮仍在进行中的会话报文抹掉。
+                # all=true 仅用于单独调试分机时做全量清空。
+                if payload.get("all"):
+                    state.reset()
+                else:
+                    state.log.clear_session(payload.get("session") or None)
+                self._send_json({"ok": True, "reset": True,
+                                 "session": payload.get("session") or None})
             else:
                 self._send_json({"error": "not found", "path": parsed.path}, 404)
 

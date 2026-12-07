@@ -133,7 +133,12 @@ async function startDial(payload) {
     lastTimelineSeq = 0;
     timelineEl.innerHTML = "";
     sigData.web = [];
+    sigData.ext1 = [];
+    sigData.ext2 = [];
     sigSignature = "";
+    $("#count-web").textContent = "0";
+    $("#count-ext1").textContent = "0";
+    $("#count-ext2").textContent = "0";
     setBanner("running", "试拨进行中…", `会话 ${currentId}`);
     $("#sessionId").textContent = currentId;
     $("#hangupBtn").disabled = false;
@@ -236,10 +241,14 @@ async function pollSession() {
   } catch (_) { /* 轮询容错 */ }
 }
 
-/* ---------------- 分机信令 ---------------- */
+/* ---------------- 分机信令（只取本轮） ---------------- */
 async function pollExtension(key) {
+  if (!currentId) { sigData[key] = []; $(`#count-${key}`).textContent = "0"; return; }
   try {
-    const r = await fetch(`/api/extensions/${key}/signaling?limit=400`);
+    // 按会话过滤：分机日志里可能混有多轮报文，这里只显示本轮的实收/实发
+    const r = await fetch(
+      `/api/extensions/${key}/signaling?limit=400&session=${encodeURIComponent(currentId)}`,
+    );
     if (!r.ok) return;
     const data = await r.json();
     sigData[key] = data.events || [];
@@ -264,7 +273,7 @@ function renderSigIfChanged() {
 function renderSig() {
   const entries = sigData[activeTab] || [];
   if (!entries.length) {
-    sigView.innerHTML = `<div class="sig-empty">暂无信令报文。<br/>发起试拨后，这里会实时显示${activeTab === "web" ? "本端 SIP 栈收发" : EXT_LABEL[activeTab] + "实收/实发"}的完整报文。</div>`;
+    sigView.innerHTML = `<div class="sig-empty">暂无信令报文。<br/>发起试拨后，这里会实时显示${activeTab === "web" ? "本端 SIP 栈收发" : EXT_LABEL[activeTab] + "本轮实收/实发"}的完整报文。</div>`;
     return;
   }
   const stick = sigStick;

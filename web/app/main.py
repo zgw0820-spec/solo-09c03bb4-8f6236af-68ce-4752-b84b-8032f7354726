@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import urllib.parse
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -95,28 +96,40 @@ async def api_hangup(sid: str) -> dict:
 
 @app.get("/api/extensions/{key}/signaling")
 async def api_extension_signaling(
-    key: str, limit: int = Query(400, ge=1, le=2000)
+    key: str,
+    limit: int = Query(400, ge=1, le=2000),
+    session: str | None = Query(None, description="只取该轮会话；缺省返回分机全部日志"),
 ) -> dict:
     target = EXTENSIONS.get(key)
     if target is None:
         raise HTTPException(status_code=404, detail=f"未知分机 {key}")
+    url = f"{target.http_url.rstrip('/')}/signaling?limit={limit}"
+    if session:
+        url += f"&session={urllib.parse.quote(session)}"
     try:
-        data = await asyncio.to_thread(
-            http_json, f"{target.http_url.rstrip('/')}/signaling?limit={limit}"
-        )
+        data = await asyncio.to_thread(http_json, url)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"读取分机 {key} 信令失败: {e}") from e
     return data
 
 
 @app.post("/api/extensions/{key}/reset")
-async def api_extension_reset(key: str) -> dict:
+async def api_extension_reset(
+    key: str,
+    session: str | None = Query(None, description="只清该轮会话；缺省只清无归属日志"),
+    all: bool = Query(False, description="true 时清空分机全部信令（调试用）"),
+) -> dict:
     target = EXTENSIONS.get(key)
     if target is None:
         raise HTTPException(status_code=404, detail=f"未知分机 {key}")
+    payload: dict = {}
+    if session:
+        payload["session"] = session
+    if all:
+        payload["all"] = True
     try:
         data = await asyncio.to_thread(
-            http_json, f"{target.http_url.rstrip('/')}/reset", "POST", {}
+            http_json, f"{target.http_url.rstrip('/')}/reset", "POST", payload
         )
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"重置分机 {key} 失败: {e}") from e

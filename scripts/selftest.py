@@ -107,9 +107,12 @@ def hangup(sid: str) -> dict:
     return data
 
 
-def ext_signaling(key: str) -> list[dict]:
-    # 走 Web 代理，顺带验证代理接口
-    status, data = http("GET", f"{WEB_BASE}/api/extensions/{key}/signaling?limit=1000")
+def ext_signaling(key: str, session: str | None = None) -> list[dict]:
+    # 走 Web 代理，顺带验证代理接口；session 给定时只看该轮报文
+    url = f"{WEB_BASE}/api/extensions/{key}/signaling?limit=1000"
+    if session:
+        url += f"&session={session}"
+    status, data = http("GET", url)
     if status != 200:
         raise RuntimeError(f"读取 {key} 信令失败 {status} {data}")
     return data.get("events", [])
@@ -193,8 +196,8 @@ def scenario_1_standard_backup_and_hangup() -> None:
     s = wait_decision(sid, 15)
     wait_ext_settle(2.0)
     s = get_session(sid)
-    m1 = parsed_ext(ext_signaling("ext1"))
-    m2 = parsed_ext(ext_signaling("ext2"))
+    m1 = parsed_ext(ext_signaling("ext1", sid))
+    m2 = parsed_ext(ext_signaling("ext2", sid))
 
     check(s["outcome"] == "connected_ext2", "决胜结果为接通 ext2", s["outcome"])
     check(s["winner"] == "B", "winner=B", s["winner"])
@@ -233,7 +236,7 @@ def scenario_1_standard_backup_and_hangup() -> None:
     hangup(sid)
     wait_ext_settle(1.2)
     s2 = get_session(sid)
-    m2b = parsed_ext(ext_signaling("ext2"))
+    m2b = parsed_ext(ext_signaling("ext2", sid))
     check(s2["status"] == "ended" and s2["outcome"] == "hung_up", "挂断后会话 ended/hung_up",
           f"{s2['status']}/{s2['outcome']}")
     check(s2["legs"]["B"]["state"] == "closed", "B 收到 BYE 200 后 closed",
@@ -259,8 +262,8 @@ def scenario_2_reject_a_early_backup() -> None:
     s = wait_decision(sid, 15)
     wait_ext_settle(2.0)
     s = get_session(sid)
-    m1 = parsed_ext(ext_signaling("ext1"))
-    m2 = parsed_ext(ext_signaling("ext2"))
+    m1 = parsed_ext(ext_signaling("ext1", sid))
+    m2 = parsed_ext(ext_signaling("ext2", sid))
 
     check(s["outcome"] == "connected_ext2", "接通 ext2", s["outcome"])
     check(s["legs"]["A"]["state"] == "rejected", "A=rejected", s["legs"]["A"]["state"])
@@ -297,8 +300,8 @@ def scenario_3_reject_b_a_answers() -> None:
     s = wait_decision(sid, 15)
     wait_ext_settle(2.0)
     s = get_session(sid)
-    m1 = parsed_ext(ext_signaling("ext1"))
-    m2 = parsed_ext(ext_signaling("ext2"))
+    m1 = parsed_ext(ext_signaling("ext1", sid))
+    m2 = parsed_ext(ext_signaling("ext2", sid))
 
     check(s["outcome"] == "connected_ext1", "接通 ext1", s["outcome"])
     check(s["winner"] == "A", "winner=A", s["winner"])
@@ -335,8 +338,8 @@ def scenario_4_both_rejected() -> None:
     s = wait_decision(sid, 12)
     wait_ext_settle(1.5)
     s = get_session(sid)
-    m1 = parsed_ext(ext_signaling("ext1"))
-    m2 = parsed_ext(ext_signaling("ext2"))
+    m1 = parsed_ext(ext_signaling("ext1", sid))
+    m2 = parsed_ext(ext_signaling("ext2", sid))
 
     check(s["status"] == "failed" and s["outcome"] == "no_answer_both_rejected",
           "结果 failed/no_answer_both_rejected", f"{s['status']}/{s['outcome']}")
@@ -363,8 +366,8 @@ def scenario_5_timeout() -> None:
     s = wait_decision(sid, 12)
     wait_ext_settle(2.0)
     s = get_session(sid)
-    m1 = parsed_ext(ext_signaling("ext1"))
-    m2 = parsed_ext(ext_signaling("ext2"))
+    m1 = parsed_ext(ext_signaling("ext1", sid))
+    m2 = parsed_ext(ext_signaling("ext2", sid))
 
     check(s["status"] == "failed" and s["outcome"] == "no_answer_timeout",
           "结果 failed/no_answer_timeout", f"{s['status']}/{s['outcome']}")
@@ -395,8 +398,8 @@ def scenario_6_late_answer_after_cancel_winner() -> None:
     s = wait_decision(sid, 15)
     wait_ext_settle(3.0)
     s = get_session(sid)
-    m1 = parsed_ext(ext_signaling("ext1"))
-    m2 = parsed_ext(ext_signaling("ext2"))
+    m1 = parsed_ext(ext_signaling("ext1", sid))
+    m2 = parsed_ext(ext_signaling("ext2", sid))
 
     check(s["outcome"] == "connected_ext1", "A 率先接听胜出", s["outcome"])
     check(s["winner"] == "A", "winner=A", s["winner"])
@@ -448,8 +451,8 @@ def scenario_7_late_after_deadline() -> None:
     s = wait_decision(sid, 12)
     wait_ext_settle(3.0)
     s = get_session(sid)
-    m1 = parsed_ext(ext_signaling("ext1"))
-    m2 = parsed_ext(ext_signaling("ext2"))
+    m1 = parsed_ext(ext_signaling("ext1", sid))
+    m2 = parsed_ext(ext_signaling("ext2", sid))
 
     check(s["status"] == "failed" and s["outcome"] == "no_answer_timeout",
           "仍判定未接通（超时）", f"{s['status']}/{s['outcome']}")
@@ -483,8 +486,8 @@ def scenario_8_race_both_answer() -> None:
     s = wait_decision(sid, 15)
     wait_ext_settle(3.0)
     s = get_session(sid)
-    m1 = parsed_ext(ext_signaling("ext1"))
-    m2 = parsed_ext(ext_signaling("ext2"))
+    m1 = parsed_ext(ext_signaling("ext1", sid))
+    m2 = parsed_ext(ext_signaling("ext2", sid))
 
     check(s["status"] == "connected" and s["winner"] in ("A", "B"),
           "有唯一赢家", f"status={s['status']} winner={s['winner']}")
@@ -509,12 +512,153 @@ def scenario_8_race_both_answer() -> None:
     # 挂断赢家后，赢家也收到一个 BYE
     hangup(sid)
     wait_ext_settle(1.2)
-    m1b = parsed_ext(ext_signaling("ext1"))
-    m2b = parsed_ext(ext_signaling("ext2"))
+    m1b = parsed_ext(ext_signaling("ext1", sid))
+    m2b = parsed_ext(ext_signaling("ext2", sid))
     total_bye = recv_requests(m1b, "BYE") + recv_requests(m2b, "BYE")
     check(total_bye == 2, "挂断赢家后两路各 1 个 BYE（合计 2）", f"total={total_bye}")
     s2 = get_session(sid)
     check(s2["status"] == "ended", "会话结束")
+
+
+def scenario_9_overlapping_rounds() -> None:
+    """⑨ 两轮重叠：先开一轮仍在等补拨时，另开第二轮打二号分机自动接听。
+
+    先开一轮 ext1 只振铃、ext2 只振铃且 2.5s 后补拨；第二轮在 0.8s 时发起，
+    把 ext2 改为立即接听。修复前第二轮 /mode 会改写先开一轮的 ext2 行为，
+    使先开一轮“只振铃”的路被接通；修复后各轮按自己 INVITE 携带的行为执行。
+    """
+    title = "两轮重叠共用模拟分机 → 行为与信令面板互不串扰"
+    print(f"\n=== 场景 9：{title} ===")
+    req1 = {
+        "second_dial_delay": 2.5, "total_timeout": 8.0,
+        "ext1": {"mode": "ring", "delay": 0.0, "reject_code": 486, "late_delay": 0.8},
+        "ext2": {"mode": "ring", "delay": 0.0, "reject_code": 486, "late_delay": 0.8},
+    }
+    sid1 = dial(req1)
+    s1_start = time.monotonic()
+    wait_ext_settle(0.8)
+    req2 = {
+        "second_dial_delay": 0.8, "total_timeout": 5.0,
+        "ext1": {"mode": "ring", "delay": 0.0, "reject_code": 486, "late_delay": 0.8},
+        "ext2": {"mode": "auto", "delay": 0.3, "reject_code": 486, "late_delay": 0.8},
+    }
+    sid2 = dial(req2)
+    s2_start = time.monotonic()
+
+    # 两轮都收敛
+    s1 = wait_decision(sid1, 15)
+    s2 = wait_decision(sid2, 15)
+    wait_ext_settle(2.5)
+
+    # 先开一轮：ext2 在 2.5s 才补拨，随后按“只振铃”等总时限；不得被第二轮接通
+    # （修复前这里会被第二轮的 auto 设置接通，且 B 在 ~0.8s 就 answered）
+    b1 = get_session(sid1)["legs"]["B"]
+    check(b1["state"] == "canceled", "先开一轮 B 最终被撤销而非接听", b1["state"])
+    check(b1["answered_t"] is None, "先开一轮 B 从未接听（行为未被后一轮覆盖）",
+          str(b1["answered_t"]))
+    ev_b1 = find_event(get_session(sid1), "invite_sent", "B")
+    check(ev_b1 is not None and ev_b1["t"] >= 2.3,
+          "先开一轮 B 仍在原定 2.5s 补拨",
+          str(ev_b1 and ev_b1["t"]))
+    check(s1["outcome"] == "no_answer_timeout", "先开一轮按原总时限判未接通", s1["outcome"])
+
+    # 后开一轮照常发起并接通
+    check(s2["status"] == "connected" and s2["winner"] == "B",
+          "后开一轮照常发起并接通 ext2", f"{s2['status']}/{s2['winner']}")
+
+    # 两轮各自分机面板：只含本轮 Call-ID 的报文
+    for sid, tag, expect_bye in ((sid1, "第一轮", False), (sid2, "第二轮", True)):
+        for key in ("ext1", "ext2"):
+            evs = ext_signaling(key, sid)
+            parsed = parsed_ext(evs)
+            call_ids = {m.header("Call-ID") for _, m in parsed}
+            session_ids = {e.get("session") for e in evs}
+            check(call_ids and all(cid for cid in call_ids), f"{tag} {key} 报文都带 Call-ID",
+                  str(len(call_ids)))
+            # 该轮的 Call-ID 只能来自本会话：与本轮 sip_log 的 Call-ID 集合交集一致
+            sess = get_session(sid)
+            own = set()
+            for entry in sess["sip_log"]:
+                try:
+                    mm = parse_message(entry["text"])
+                except Exception:  # noqa: BLE001
+                    continue
+                cid = mm.header("Call-ID")
+                if cid:
+                    own.add(cid)
+            check(call_ids <= own, f"{tag} {key} 无另一轮报文混入",
+                  f"panel={len(call_ids)} own={len(own)}")
+            check(session_ids == {sid}, f"{tag} {key} 面板按会话标记过滤",
+                  str(session_ids))
+        # 第二轮 B 有 BYE 前不应在首轮面板出现
+    # 首轮 ext2 面板不得出现第二轮“立即接听”导致的 200
+    m1_first = parsed_ext(ext_signaling("ext2", sid1))
+    check(sent_responses(m1_first, 200, "INVITE") == 0,
+          "先开一轮 ext2 面板没有接听 200", str(sent_responses(m1_first, 200, "INVITE")))
+    check(recv_requests(m1_first, "CANCEL") == 1,
+          "先开一轮 ext2 面板有本轮 CANCEL", str(recv_requests(m1_first, "CANCEL")))
+    prev_ids = {e["id"] for e in ext_signaling("ext2", sid1)}
+
+    # 另一轮开拨后，首轮已有报文仍可查；迟到的应答也记回原轮
+    m2_second = parsed_ext(ext_signaling("ext2", sid2))
+    check(sent_responses(m2_second, 200, "INVITE") == 1,
+          "后开一轮 ext2 面板恰有 1 个接听 200",
+          str(sent_responses(m2_second, 200, "INVITE")))
+    # 第二轮挂断后 B 收 BYE；两条面板仍互不污染
+    hangup(sid2)
+    wait_ext_settle(1.0)
+    m1_after = parsed_ext(ext_signaling("ext2", sid1))
+    m2_after = parsed_ext(ext_signaling("ext2", sid2))
+    check(recv_requests(m1_after, "BYE") == 0, "挂断后首轮 ext2 面板仍无 BYE",
+          str(recv_requests(m1_after, "BYE")))
+    check(recv_requests(m2_after, "BYE") == 1, "后开一轮 ext2 实收 1 个 BYE",
+          str(recv_requests(m2_after, "BYE")))
+    first_ids = {e["id"] for e in ext_signaling("ext2", sid1)}
+    check(first_ids == prev_ids and first_ids,
+          "另一轮开拨/挂断后，首轮已有报文仍可查", f"ids={len(first_ids)}")
+
+
+def scenario_10_late_answer_routed_to_origin() -> None:
+    """⑩ 首轮 ext2 撤销后迟到接听；期间第二轮已开拨——迟到 200 仍记回首轮并 ACK/唯一 BYE。"""
+    title = "两轮重叠时首轮迟到应答记回原轮"
+    print(f"\n=== 场景 10：{title} ===")
+    req1 = {
+        "second_dial_delay": 1.0, "total_timeout": 2.2,
+        "ext1": {"mode": "ring", "delay": 0.0, "reject_code": 486, "late_delay": 0.8},
+        "ext2": {"mode": "answer_after_cancel", "delay": 0.6, "reject_code": 486,
+                 "late_delay": 1.2},
+    }
+    sid1 = dial(req1)
+    wait_ext_settle(1.4)   # 首轮已补拨 ext2；第二轮在首轮总时限前开拨
+    req2 = {
+        "second_dial_delay": 0.5, "total_timeout": 4.0,
+        "ext1": {"mode": "ring", "delay": 0.0, "reject_code": 486, "late_delay": 0.8},
+        "ext2": {"mode": "reject", "delay": 0.3, "reject_code": 603, "late_delay": 0.8},
+    }
+    sid2 = dial(req2)
+    wait_ext_settle(3.2)   # 等首轮总时限 2.2s 撤销 + 迟到 1.2s 的 200 与 ACK/BYE
+    s1 = get_session(sid1)
+    m1 = parsed_ext(ext_signaling("ext2", sid1))
+    m2 = parsed_ext(ext_signaling("ext2", sid2))
+    check(find_event(s1, "late_answer", "B") is not None,
+          "首轮时间线记录 ext2 迟到应答",
+          str([e['kind'] for e in s1['timeline']]))
+    check(sent_responses(m1, 200, "INVITE") == 1, "首轮 ext2 面板有迟到 200",
+          str(sent_responses(m1, 200, "INVITE")))
+    check(recv_requests(m1, "ACK") == 1, "迟到 200 的 ACK 记回首轮",
+          str(recv_requests(m1, "ACK")))
+    check(recv_requests(m1, "BYE") == 1, "首发迟到路仅 1 个 BYE（本轮）",
+          str(recv_requests(m1, "BYE")))
+    check(s1["legs"]["B"]["bye_sent"] is True, "首轮 B bye_sent=True")
+    check(sent_responses(m2, 603, "INVITE") == 1, "后开一轮 ext2 面板只有本轮 603",
+          str(sent_responses(m2, 603, "INVITE")))
+    check(recv_requests(m2, "BYE") == 0, "后开一轮 ext2 未受首轮 BYE 影响")
+    # 首轮 ext2 面板不含第二轮 Call-ID
+    s1_ids = {parse_message(e["text"]).header("Call-ID")
+              for e in get_session(sid1)["sip_log"] if e["slot"] == "B"}
+    panel_ids = {m.header("Call-ID") for _, m in m1}
+    check(panel_ids <= s1_ids, "迟到应答记回原轮（Call-ID 归属首轮）",
+          f"panel={len(panel_ids)} own={len(s1_ids)}")
 
 
 def unit_checks() -> None:
@@ -541,6 +685,16 @@ def unit_checks() -> None:
     pa = parse_name_addr('<sip:1001@ext1:5060>;tag=u1')
     check(pa["params"].get("tag") == "u1", "To tag 解析")
     check(uri_host_port(pa["uri"]) == ("ext1", 5060), "URI host/port 解析")
+    # 分机行为扩展头解析：合法项生效，非法项忽略
+    from ext.sim_extension import parse_behavior, DEFAULT_CFG
+    beh = parse_behavior("mode=auto;delay=0.3;reject_code=603;late_delay=1.2")
+    check(beh == {"mode": "auto", "delay": 0.3, "reject_code": 603, "late_delay": 1.2},
+          "行为头完整解析", str(beh))
+    bad = parse_behavior("mode=bogus;delay=xx;reject_code=200;late_delay=-1")
+    # 非法 mode/数字/码被忽略；负数延迟按 0 夹取
+    check(bad == {"late_delay": 0.0}, "非法行为项被忽略、负延迟夹取为 0", str(bad))
+    check(parse_behavior(None) == {} and dict(DEFAULT_CFG)["mode"] == "auto",
+          "缺失行为头回落到默认配置")
 
 
 def page_checks() -> None:
@@ -578,6 +732,8 @@ def main() -> int:
         scenario_6_late_answer_after_cancel_winner,
         scenario_7_late_after_deadline,
         scenario_8_race_both_answer,
+        scenario_9_overlapping_rounds,
+        scenario_10_late_answer_routed_to_origin,
     ]
     for fn in scenarios:
         try:

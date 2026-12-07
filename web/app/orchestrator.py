@@ -71,6 +71,18 @@ MODE_LABELS = {
     "race_answer": "同步竞速接听",
 }
 
+# 本轮标识与行为随 INVITE 下发，模拟分机据此按轮快照，不再受其他轮次的 /mode 影响
+HDR_SESSION = "X-Dutydial-Session"
+HDR_BEHAVIOR = "X-Dutydial-Behavior"
+
+
+def behavior_header(beh: ExtBehavior) -> str:
+    """把本轮该分机的行为编码进 INVITE 扩展头。"""
+    return (
+        f"mode={beh.mode};delay={beh.delay:g};"
+        f"reject_code={beh.reject_code};late_delay={beh.late_delay:g}"
+    )
+
 
 @dataclass
 class Leg:
@@ -111,6 +123,8 @@ class Session:
     second_task: asyncio.Task | None = None
     deadline_task: asyncio.Task | None = None
     finished_mono: float | None = None
+    # 启动序号：用于快照/时间线排序，并让每轮的分机配置事件带上唯一轮次标记
+    start_seq: int = 0
 
 
 class DialManager:
@@ -121,6 +135,7 @@ class DialManager:
         self.call_index: dict[str, tuple[str, str]] = {}
         self.inbox: asyncio.Queue[tuple[SipMessage, tuple[str, int], bytes]] = asyncio.Queue()
         self._worker: asyncio.Task | None = None
+        self._start_seq = 0
 
     # ---------- 生命周期 ----------
     def start_worker(self) -> None:
@@ -176,7 +191,8 @@ class DialManager:
     # ---------- 发起试拨 ----------
     async def start_dial(self, req: DialRequest) -> Session:
         sid = uuid.uuid4().hex[:8]
-        s = Session(id=sid, req=req)
+        self._start_seq += 1
+        s = Session(id=sid, req=req, start_seq=self._start_seq)
         for slot, key in (("A", "ext1"), ("B", "ext2")):
             target = EXTENSIONS[key]
             leg = Leg(
@@ -191,7 +207,7 @@ class DialManager:
             s, "dial_start",
             f"试拨开始：首拨 {s.legs['A'].target.name}（{s.legs['A'].target.number}）；"
             f"首路未接通时在 {req.second_dial_delay:g}s 补拨 {s.legs['B'].target.name}（{s.legs['B'].target.number}）；"
-            f"总时限 {req.total_timeout:g}s",
+            f"总时限 {req.total_timeout:g}s；本轮会话 {sid}",
         )
 
         await self._configure_extensions(s, req)
@@ -204,6 +220,12 @@ class DialManager:
         return s
 
     async def _configure_extensions(self, s: Session, req: DialRequest) -> None:
+        """把本轮行为同步给分机控制接口。
+
+        仅为此兼容/可观测性：真正的行为随 INVITE 的 X-Dutydial-Behavior 下发并按
+        INVITE 快照，所以即使两轮交错、后一轮覆盖了 /mode，先开的一轮也不会改变行为。
+        这里也**不再清空分机全局信令日志**——日志按会话标记，每轮只读自己的。
+        """
         for key, beh in (("ext1", req.ext1), ("ext2", req.ext2)):
             target = EXTENSIONS[key]
             base = target.http_url.rstrip("/")
@@ -219,13 +241,15 @@ class DialManager:
                     extra = f"，撤销后 {beh.late_delay:g}s 发接听"
                 self.add_event(
                     s, "config",
-                    f"已设置 {target.name}（{target.number}）行为：{detail}{extra}（并清空旧信令日志）",
+                    f"已为本轮 {target.name}（{target.number}）登记行为：{detail}{extra}"
+                    f"（随 INVITE 下发，轮次 {s.id}）",
                     target.slot,
                 )
             except Exception as e:  # noqa: BLE001
                 self.add_event(
                     s, "config_warn",
-                    f"设置 {target.name} 行为失败：{e}；该分机将沿用自身默认行为",
+                    f"设置 {target.name} 行为失败：{e}；本轮 INVITE 仍会携带行为头"
+                    f"（轮次 {s.id}）",
                     target.slot, level="warn",
                 )
 
@@ -243,7 +267,6 @@ class DialManager:
                 time.sleep(0.5)
         else:
             raise RuntimeError(f"分机控制接口 {base} 不可用: {last_err}")
-        http_json(f"{base}/reset", method="POST", obj={}, timeout=5.0)
         http_json(
             f"{base}/mode", method="POST",
             obj={
@@ -271,8 +294,9 @@ class DialManager:
     def _our_contact(self) -> str:
         return f'<sip:{CALLER_USER}@{SIP_VIA_HOST}:{SIP_VIA_PORT}>'
 
-    def _build_invite(self, leg: Leg) -> SipMessage:
+    def _build_invite(self, s: Session, leg: Leg) -> SipMessage:
         req_uri = f"sip:{leg.target.number}@{leg.target.sip_host}:{leg.target.sip_port}"
+        beh = s.req.ext1 if leg.key == "ext1" else s.req.ext2
         return SipMessage(
             method="INVITE",
             request_uri=req_uri,
@@ -284,6 +308,9 @@ class DialManager:
                 ("CSeq", f"{leg.cseq} INVITE"),
                 ("Contact", self._our_contact()),
                 ("Max-Forwards", "70"),
+                # 本轮标识 + 本条路的行为快照（分机据此隔离重叠轮次）
+                (HDR_SESSION, s.id),
+                (HDR_BEHAVIOR, behavior_header(beh)),
                 ("User-Agent", "DutyDial-FastAPI/1.0 signaling-demo"),
             ],
         )
@@ -292,7 +319,7 @@ class DialManager:
         leg = s.legs[slot]
         if leg.state != PENDING:
             return
-        msg = self._build_invite(leg)
+        msg = self._build_invite(s, leg)
         leg.invite = msg
         data = self.endpoint.send(msg, leg.target.sip_addr)
         self._log_sip(s, "send", slot, leg.target.sip_addr, data, note="INVITE")
@@ -348,6 +375,7 @@ class DialManager:
                 ("Call-ID", leg.call_id),
                 ("CSeq", f"{leg.cseq} CANCEL"),
                 ("Max-Forwards", "70"),
+                (HDR_SESSION, s.id),
             ],
         )
         data = self.endpoint.send(cancel, leg.target.sip_addr)
@@ -379,6 +407,7 @@ class DialManager:
                 ("Call-ID", leg.call_id),
                 ("CSeq", f"{leg.cseq} ACK"),
                 ("Max-Forwards", "70"),
+                (HDR_SESSION, s.id),
             ],
         )
         data = self.endpoint.send(ack, target)
@@ -399,6 +428,7 @@ class DialManager:
                 ("Call-ID", leg.call_id),
                 ("CSeq", f"{leg.cseq} ACK"),
                 ("Max-Forwards", "70"),
+                (HDR_SESSION, s.id),
             ],
         )
         data = self.endpoint.send(ack, peer)
@@ -422,6 +452,7 @@ class DialManager:
                 ("CSeq", f"{leg.cseq + 1} BYE"),
                 ("Contact", self._our_contact()),
                 ("Max-Forwards", "70"),
+                (HDR_SESSION, s.id),
             ],
         )
         data = self.endpoint.send(bye, target)

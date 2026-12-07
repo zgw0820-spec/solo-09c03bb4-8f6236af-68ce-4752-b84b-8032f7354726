@@ -151,8 +151,8 @@
       <div class="panel sig-panel">
         <div class="sig-tabs">
           <button class="sig-tab active" data-tab="web">本端 SIP 栈 <span class="count" id="count-web">0</span></button>
-          <button class="sig-tab" data-tab="ext1">分机一 1001 实收 <span class="count" id="count-ext1">0</span></button>
-          <button class="sig-tab" data-tab="ext2">分机二 1002 实收 <span class="count" id="count-ext2">0</span></button>
+          <button class="sig-tab" data-tab="ext1">分机一 1001 本轮实收/实发 <span class="count" id="count-ext1">0</span></button>
+          <button class="sig-tab" data-tab="ext2">分机二 1002 本轮实收/实发 <span class="count" id="count-ext2">0</span></button>
           <span class="sig-auto">自动刷新 1s</span>
         </div>
         <div id="sigView" class="sig-view"></div>
@@ -162,7 +162,8 @@
 
   <footer class="footer">
     仅演示 SIP 信令流程（无 RTP/媒体）。模拟分机由 Docker Compose 中两个独立容器提供，
-    可在页内配置拒接 / 延迟接听 / 撤销后应答；各分机实收信令见对应标签页。
+    可在页内配置拒接 / 延迟接听 / 撤销后应答。每轮行为随 INVITE 下发并按轮隔离，
+    分机标签页只显示本轮的实收/实发报文；两轮重叠时互不干扰。
   </footer>
 
   <script src="/static/app.js"></script>
